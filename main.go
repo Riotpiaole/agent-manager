@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/YoanWai/agent-manager/internal/hooks"
 	"github.com/YoanWai/agent-manager/internal/mcpserver"
 	"github.com/YoanWai/agent-manager/internal/sessioncmd"
+	"github.com/YoanWai/agent-manager/internal/spawn"
 	"github.com/YoanWai/agent-manager/internal/status"
 	"github.com/YoanWai/agent-manager/internal/store"
 	"github.com/YoanWai/agent-manager/internal/tmux"
@@ -96,6 +98,7 @@ Commands:
   rename       Rename the current agent session
   review-repo  Record the repository for the current agent session
   review-base  Record the base ref for the current agent session
+  spawn        Launch a new tracked session headlessly (no TUI)
 
 Options:
   -h, --help     Show this help text
@@ -109,6 +112,7 @@ func subcommands() map[string]func(args []string) error {
 		"rename":      withConfigDir(runRename),
 		"review-repo": withConfigDir(runReviewRepo),
 		"review-base": withConfigDir(runReviewBase),
+		"spawn":       withConfigDir(runSpawn),
 		"mcp": withConfigDir(func(args []string, sessionID, configDir string) error {
 			return mcpserver.Run(configDir, sessionID, version)
 		}),
@@ -167,6 +171,66 @@ func runReviewBase(args []string, sessionID, configDir string) error {
 		return err
 	}
 	fmt.Println(message)
+	return nil
+}
+
+// runSpawn is the headless equivalent of the TUI's "new session" form: it
+// creates a real tracked session (tmux pane on the manager's private
+// socket + a state.db row) without a human ever pressing a key, so a
+// caller like an external pipeline coordinator gets a session
+// agent-manager actually knows about, not a bare tmux pane it will never
+// list or poll. See internal/spawn for the shared launch logic.
+func runSpawn(args []string, _ string, configDir string) error {
+	fs := flag.NewFlagSet("spawn", flag.ContinueOnError)
+	tool := fs.String("tool", "", "tool block from config.toml to launch, e.g. pi")
+	cwd := fs.String("cwd", "", "working directory the session launches in")
+	name := fs.String("name", "", "session label; defaults to the tool name")
+	group := fs.String("group", "", "optional group label")
+	prompt := fs.String("prompt", "", "optional first prompt")
+	provider := fs.String("provider", "", "optional --provider flag to pass the launched tool")
+	model := fs.String("model", "", "optional --model flag to pass the launched tool")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *tool == "" || *cwd == "" {
+		return fmt.Errorf("usage: agent-manager spawn --tool <name> --cwd <dir> [--name <label>] [--group <label>] [--prompt <text>] [--provider <name>] [--model <pattern>]")
+	}
+
+	cfg, err := config.LoadDir(configDir)
+	if err != nil {
+		return err
+	}
+	tmuxDrv, err := tmux.New()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		return err
+	}
+	st, err := store.Open(filepath.Join(configDir, "state.db"))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	sess, err := spawn.Session(spawn.Deps{
+		Cfg:   cfg,
+		Store: st,
+		Tmux:  tmuxDrv,
+		Hooks: hooks.NewManager(configDir),
+	}, spawn.Options{
+		Tool:     *tool,
+		Name:     *name,
+		Cwd:      *cwd,
+		Group:    *group,
+		Prompt:   *prompt,
+		Provider: *provider,
+		Model:    *model,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Println(sess.ID)
 	return nil
 }
 
